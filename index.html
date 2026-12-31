@@ -31,6 +31,9 @@ label.r{display:flex;align-items:center;gap:6px}input[type=range]{width:80px;acc
 <select id="page" hidden aria-label="Trang PDF"></select>
 <button id="auto" aria-pressed="true">Dò tự động</button>
 <button id="hand" aria-pressed="false">Vẽ tay</button>
+<button id="block" aria-pressed="false">Chặn vùng</button><button id="unblock">Bỏ vùng chặn</button>
+<label class="r">Phạm vi <select id="scope"><option value="m">Chỉ một đường</option><option value="n">Cả mạng nối</option></select></label>
+<label class="r" title="Ô nhỏ hơn mức này được coi là linh kiện, không tô. 0 = tắt">Cỡ ô bỏ qua <input id="box" type="range" min="0" max="12" step="0.5" value="4"></label>
 <label class="r">Màu <input id="color" type="color" value="#ff0000"></label>
 <button id="undo">Hoàn tác</button>
 <button id="clear">Xóa hết màu</button>
@@ -49,12 +52,12 @@ label.r{display:flex;align-items:center;gap:6px}input[type=range]{width:80px;acc
 <script>
 const $=id=>document.getElementById(id);
 const base=$('base'),over=$('over'),bx=base.getContext('2d',{willReadFrequently:true}),ox=over.getContext('2d');
-let W=0,H=0,dark,segs=[],marks=[],zoom=1,mode='auto',draft=null,pdf=null,job=0;
+let blocks=[],from=null,W=0,H=0,dark,segs=[],marks=[],zoom=1,mode='auto',draft=null,pdf=null,job=0;
 const say=t=>$('msg').textContent=t;
 
 function sized(w,h){W=base.width=over.width=Math.round(w);H=base.height=over.height=Math.round(h);bx.fillStyle='#fff';bx.fillRect(0,0,W,H)}
 function ready(){
-  marks=[];draft=null;$('empty').style.display='none';$('stage').style.display='block';
+  marks=[];blocks=[];draft=null;$('empty').style.display='none';$('stage').style.display='block';
   analyze();fit();say('Bấm vào một đường để tô. Bấm lại đường đã tô để bỏ màu.');
 }
 async function load(f){
@@ -99,34 +102,68 @@ function runs(o,minLen){
   }
   return out.filter(g=>g.q-g.p<14);
 }
+/* Tìm ô chữ nhật nhỏ: vùng trắng có đủ 4 cạnh tối bao quanh */
+function findBoxes(lim){
+  const boxes=[];if(!lim)return boxes;
+  const seen=new Uint8Array(W*H),st=new Int32Array(W*H);let n=0;
+  const add=i=>{if(!seen[i]&&!dark[i]){seen[i]=1;st[n++]=i}};
+  const edge=(len,at)=>{let c=0;for(let k=0;k<len;k++)if(at(k,1)||at(k,2)||at(k,3))c++;return c>=.85*len};
+  const d=(x,y)=>x>=0&&y>=0&&x<W&&y<H&&dark[y*W+x];
+  for(let s=0;s<W*H;s++){
+    if(seen[s]||dark[s])continue;
+    let x0=W,x1=0,y0=H,y1=0;add(s);
+    while(n){const i=st[--n],x=i%W,y=(i-x)/W;
+      if(x<x0)x0=x;if(x>x1)x1=x;if(y<y0)y0=y;if(y>y1)y1=y;
+      if(x)add(i-1);if(x<W-1)add(i+1);if(y)add(i-W);if(y<H-1)add(i+W)}
+    const w=x1-x0+1,h=y1-y0+1;
+    if(w<5||h<5||Math.min(w,h)>lim||Math.max(w,h)>.35*Math.max(W,H))continue;
+    if(edge(w,(k,j)=>d(x0+k,y0-j))&&edge(w,(k,j)=>d(x0+k,y1+j))&&edge(h,(k,j)=>d(x0-j,y0+k))&&edge(h,(k,j)=>d(x1+j,y0+k)))boxes.push({x0,x1,y0,y1});
+  }
+  return boxes;
+}
+function isBoxEdge(s,boxes){
+  const reach=(s.q-s.p+1)/2+4,iv=[];
+  for(const b of boxes){
+    const [u0,u1,v0,v1]=s.o?[b.y0,b.y1,b.x0,b.x1]:[b.x0,b.x1,b.y0,b.y1];
+    if(Math.abs(s.c-v0)<=reach||Math.abs(s.c-v1)<=reach)iv.push([Math.max(s.a,u0-7),Math.min(s.b,u1+7)]);
+  }
+  let cover=0,end=s.a-1;
+  iv.sort((a,b)=>a[0]-b[0]).forEach(([a,b])=>{a=Math.max(a,end+1);if(b>=a){cover+=b-a+1;end=b}});
+  return cover>=.85*(s.b-s.a+1);
+}
 function analyze(){
   const d=bx.getImageData(0,0,W,H).data,t=+$('th').value;
   dark=new Uint8Array(W*H);
   for(let i=0,j=0;i<dark.length;i++,j+=4)dark[i]=d[j]*.299+d[j+1]*.587+d[j+2]*.114<t?1:0;
-  const min=+$('min').value,gap=+$('gap').value,hs=runs(0,min),vs=runs(1,min),tol=5;
-  segs=hs.concat(vs);segs.forEach(s=>{s.c=(s.p+s.q)/2;s.n=[]});
-  const link=(a,b)=>{a.n.push(b);b.n.push(a)};
+  const boxes=findBoxes(+$('box').value/100*Math.max(W,H));
+  for(const b of blocks)for(let y=b.y0;y<=b.y1;y++)dark.fill(0,y*W+b.x0,y*W+b.x1+1);
+  const min=+$('min').value,gap=+$('gap').value,tol=3;
+  const keep=s=>{s.c=(s.p+s.q)/2;s.n=[];s.m=[];return !isBoxEdge(s,boxes)};
+  const hs=runs(0,min).filter(keep),vs=runs(1,min).filter(keep);
+  segs=hs.concat(vs);
+  // n: mọi điểm nối; m: chỉ nối tiếp cùng một đường (góc, khe hở)
+  const link=(a,b,same)=>{a.n.push(b);b.n.push(a);if(same){a.m.push(b);b.m.push(a)}};
   const px=(x,y)=>x>=0&&y>=0&&x<W&&y<H&&dark[(y|0)*W+(x|0)];
   for(const h of hs)for(const v of vs){
     const x=v.c,y=h.c,th=h.q-h.p+1,tv=v.q-v.p+1;
     if(x<h.a-tol-tv/2||x>h.b+tol+tv/2||y<v.a-tol-th/2||y>v.b+tol+th/2)continue;
-    const end=x<=h.a+tol+tv/2||x>=h.b-tol-tv/2||y<=v.a+tol+th/2||y>=v.b-tol-th/2;
+    const he=x<=h.a+tol+tv/2||x>=h.b-tol-tv/2,ve=y<=v.a+tol+th/2||y>=v.b-tol-th/2,end=he||ve;
     let dot=false;
     if(!end){ // giao nhau giữa hai đường: chỉ nối khi có chấm nút
       const dx=tv/2+2,dy=th/2+2;
       dot=[[-1,-1],[1,-1],[-1,1],[1,1]].filter(([i,k])=>px(x+i*dx,y+k*dy)).length>=3;
     }
-    if(end||dot)link(h,v);
+    if(end||dot)link(h,v,he&&ve);
   }
   for(const list of [hs,vs]){ // nối các đoạn thẳng hàng bị đứt
     list.sort((a,b)=>a.a-b.a);
     for(let i=0;i<list.length;i++)for(let k=i+1;k<list.length;k++){
       const a=list[i],b=list[k];if(b.a-a.b>gap)break;
-      if(Math.abs(a.c-b.c)<=2.5&&b.a>=a.b-2)link(a,b);
+      if(Math.abs(a.c-b.c)<=2.5&&b.a>=a.b-2)link(a,b,true);
     }
   }
 }
-function trace(s){const seen=new Set([s]);for(const x of seen)x.n.forEach(y=>seen.add(y));return [...seen]}
+function trace(s){const k=$('scope').value,seen=new Set([s]);for(const x of seen)x[k].forEach(y=>seen.add(y));return [...seen]}
 function pick(x,y){
   const r=12*W/over.getBoundingClientRect().width;let best=null,bd=r;
   for(const s of segs){
@@ -139,6 +176,7 @@ function pick(x,y){
 const lw=()=>Math.max(3,W/500);
 function paint(){
   ox.clearRect(0,0,W,H);ox.globalAlpha=.85;ox.lineCap=ox.lineJoin='round';
+  ox.save();ox.strokeStyle='#777';ox.lineWidth=2;ox.setLineDash([8,6]);blocks.forEach(b=>ox.strokeRect(b.x0,b.y0,b.x1-b.x0,b.y1-b.y0));ox.restore();
   for(const m of draft?marks.concat(draft):marks){
     ox.fillStyle=ox.strokeStyle=m.color;
     if(m.pts){ox.lineWidth=lw();ox.beginPath();m.pts.forEach((p,i)=>i?ox.lineTo(...p):ox.moveTo(...p));ox.stroke();
@@ -147,8 +185,17 @@ function paint(){
   }
 }
 function finish(){if(draft&&draft.pts.length>1)marks.push(draft);draft=null;paint()}
+function pos(e){const b=over.getBoundingClientRect();return [(e.clientX-b.left)*W/b.width,(e.clientY-b.top)*H/b.height]}
+function reanalyze(msg){marks=marks.filter(m=>m.pts);analyze();paint();say(msg)}
+over.addEventListener('pointerdown',e=>{if(mode==='block'){from=pos(e);over.setPointerCapture(e.pointerId)}});
+over.addEventListener('pointerup',e=>{
+  if(mode!=='block'||!from)return;const to=pos(e),c=(v,m)=>Math.round(Math.min(m-1,Math.max(0,v)));
+  const r={x0:c(Math.min(from[0],to[0]),W),x1:c(Math.max(from[0],to[0]),W),y0:c(Math.min(from[1],to[1]),H),y1:c(Math.max(from[1],to[1]),H)};
+  from=null;if(r.x1-r.x0<4||r.y1-r.y0<4)return;blocks.push(r);reanalyze('Đã chặn vùng. Chọn “Dò tự động” rồi bấm lại đường cần tô.');
+});
 over.addEventListener('click',e=>{
-  const b=over.getBoundingClientRect(),x=(e.clientX-b.left)*W/b.width,y=(e.clientY-b.top)*H/b.height;
+  if(mode==='block')return;
+  const [x,y]=pos(e);
   if(mode==='hand'){
     draft=draft||{color:$('color').value,pts:[]};draft.pts.push([x,y]);paint();return;
   }
@@ -162,7 +209,9 @@ over.addEventListener('click',e=>{
 over.addEventListener('dblclick',()=>{if(mode==='hand')finish()});
 addEventListener('keydown',e=>{if(e.key==='Enter'&&draft)finish();if(e.key==='Escape'){draft=null;paint()}});
 function setMode(m){finish();mode=m;$('auto').setAttribute('aria-pressed',m==='auto');$('hand').setAttribute('aria-pressed',m==='hand');
-  say(m==='hand'?'Bấm lần lượt các điểm dọc theo đường. Bấm đúp hoặc Enter để kết thúc.':'Bấm vào một đường để tô.')}
+  $('block').setAttribute('aria-pressed',m==='block');over.style.touchAction=m==='block'?'none':'';
+  say(m==='block'?'Kéo chuột khoanh linh kiện hoặc vùng không cho đường đi qua.':m==='hand'?'Bấm lần lượt các điểm dọc theo đường. Bấm đúp hoặc Enter để kết thúc.':'Bấm vào một đường để tô.')}
+$('block').onclick=()=>setMode('block');$('unblock').onclick=()=>{if(W){blocks=[];reanalyze('Đã bỏ các vùng chặn.')}};
 $('auto').onclick=()=>setMode('auto');$('hand').onclick=()=>setMode('hand');
 $('undo').onclick=()=>{if(draft){draft.pts.pop();if(!draft.pts.length)draft=null}else marks.pop();paint()};
 $('clear').onclick=()=>{marks=[];draft=null;paint()};
@@ -170,7 +219,7 @@ function setZoom(z){zoom=Math.min(5,Math.max(.1,z));$('stage').style.width=W*zoo
 function fit(){setZoom(Math.min(($('view').clientWidth-24)/W,($('view').clientHeight-24)/H))}
 $('zi').onclick=()=>setZoom(zoom*1.25);$('zo').onclick=()=>setZoom(zoom/1.25);$('fit').onclick=fit;
 $('view').addEventListener('wheel',e=>{if(e.ctrlKey&&W){e.preventDefault();setZoom(zoom*(e.deltaY<0?1.15:1/1.15))}},{passive:false});
-for(const id of ['th','min','gap'])$(id).onchange=()=>{if(!W)return;marks=marks.filter(m=>m.pts);analyze();paint();say('Đã phân tích lại. Hãy bấm lại đường cần tô.')};
+for(const id of ['th','min','gap','box'])$(id).onchange=()=>{if(!W)return;marks=marks.filter(m=>m.pts);analyze();paint();say('Đã phân tích lại. Hãy bấm lại đường cần tô.')};
 $('page').onchange=e=>renderPage(+e.target.value,++job);
 $('file').onchange=e=>{load(e.target.files[0]);e.target.value=''};
 addEventListener('dragover',e=>e.preventDefault());
